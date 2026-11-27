@@ -31,8 +31,12 @@
 //! frame's and sample's `CLOCK_MONOTONIC` time plus the clocks' offset when it is published.
 //! Images are published reliable, keep-last --depth (1), as the ZED wrapper's; --best-effort.
 //! Every 10 s it logs the frames captured and published and what rectifying and publishing took.
-//! After 3 s without a frame it opens the camera again. Stops on SIGINT or SIGTERM, or after
-//! --seconds.
+//! When the video stops (no frame for 3 s, or it left the bus) it opens the camera again. When
+//! that fails it restarts the camera (its MCU, as a replug would; ~1 s) and opens it again: at once
+//! if the video is there but did not open (it stopped with USB protocol errors, -71, and stayed
+//! so), after 3 s if the video left the bus and stayed off it; not while another program has the
+//! video (zed-capture's `Recovery`). SIGUSR1 restarts the camera at once. Stops on SIGINT or
+//! SIGTERM, or after --seconds.
 //!
 //! For images over Fast DDS's shared memory, run it with a segment larger than the default
 //! 512 KB (FASTRTPS_DEFAULT_PROFILES_FILE; mr-neuro-nav's scripts/idog/fastdds_shm16.xml): with it
@@ -54,12 +58,17 @@ use r2r::geometry_msgs::msg::Vector3;
 use r2r::sensor_msgs::msg::{CameraInfo, Image, Imu};
 use r2r::std_msgs::msg::Header;
 use rectify::Rectifier;
-use zed_capture::{AutoExposureConfig, Camera, GradientConfig, ImuSample, VideoConfig};
+use zed_capture::{AutoExposureConfig, Camera, GradientConfig, ImuSample, Recovery, VideoConfig};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static RESTART: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn on_restart(_: libc::c_int) {
+    RESTART.store(true, Ordering::Relaxed);
 }
 
 const USAGE: &str = "usage: zed_ros [--images rect|raw|both] [--exposure active|gradient|camera] [--mains 50|60] [--eyes both|left|right] [--rect FX,CX,CY] [--calibration SN.conf] [--rectify gpu|cpu] [--no-jpeg] [--jpeg-quality 90] [--best-effort] [--depth N] [--no-imu] [--prefix /zed] [--seconds S]";
@@ -70,6 +79,8 @@ const STALL: Duration = Duration::from_secs(3);
 const SYNC_WAIT: Duration = Duration::from_secs(15);
 /// How often it logs.
 const LOG_EVERY: Duration = Duration::from_secs(10);
+/// How often the same failure to open the camera is logged again.
+const REPEAT_LOG_EVERY: Duration = Duration::from_secs(30);
 const EYES: [&str; 2] = ["left", "right"];
 
 struct Args {
@@ -231,6 +242,40 @@ fn open(config: &VideoConfig) -> Result<(Camera, Option<String>), String> {
         imu.reset_stats();
     }
     Ok((camera, d.serial))
+}
+
+/// Opens the camera (see [`open`]); when that fails, restarts it (as a replug would) if
+/// zed-capture's `Recovery` says it is time to, and opens it once more.
+fn open_or_restart(
+    config: &VideoConfig,
+    recovery: &mut Recovery,
+    restarts: &mut u64,
+) -> Result<Camera, String> {
+    let why = match open(config) {
+        Ok((camera, _)) => {
+            recovery.opened();
+            return Ok(camera);
+        }
+        Err(e) => e,
+    };
+    if STOP.load(Ordering::Relaxed) {
+        return Err(why);
+    }
+    let t0 = Instant::now();
+    match recovery.failed() {
+        Ok(None) => return Err(why),
+        Ok(Some(_)) => {
+            *restarts += 1;
+            eprintln!(
+                "zed_ros: {why}: restarted the camera, back after {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        Err(e) => return Err(format!("{why}; restarting the camera: {e}")),
+    }
+    let (camera, _) = open(config)?;
+    recovery.opened();
+    Ok(camera)
 }
 
 /// Counts over a log period, and in all.
@@ -508,8 +553,9 @@ fn run(a: Args) -> Result<(), String> {
         false => None,
     };
     eprintln!("zed_ros: opening the ZED ({} exposure)", a.exposure);
-    let (cam, _) = open(&config)?;
-    let mut camera = Some(cam);
+    let (mut recovery, mut restarts) = (Recovery::new(), 0u64);
+    let mut retry_log: Option<(String, Instant)> = None;
+    let mut camera = Some(open_or_restart(&config, &mut recovery, &mut restarts)?);
     let eyes: Vec<&str> = (0..2).filter(|&e| a.eyes[e]).map(|e| EYES[e]).collect();
     let kinds: Vec<&str> = [(a.rect, "image_rect,camera_info"), (a.raw, "image_raw")]
         .iter()
@@ -542,40 +588,70 @@ fn run(a: Args) -> Result<(), String> {
         && a.seconds
             .is_none_or(|s| started.elapsed().as_secs_f64() < s)
     {
-        // After a stall, the camera again
+        if RESTART.swap(false, Ordering::Relaxed) {
+            eprintln!("zed_ros: SIGUSR1: restarting the camera");
+            if let Some(c) = camera.take() {
+                let v = c.video().stats();
+                lost += v.missing_by_time;
+                ring_drops += v.ring_drops;
+            }
+            let t0 = Instant::now();
+            match zed_capture::reset() {
+                Ok(_) => {
+                    restarts += 1;
+                    eprintln!(
+                        "zed_ros: the camera restarted, back after {:.1} s",
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => eprintln!("zed_ros: restarting the camera: {e}"),
+            }
+        }
+        // After a stall or a restart, the camera again
         let Some(cam) = camera.as_ref() else {
-            match open(&config) {
-                Ok((c, _)) => {
+            match open_or_restart(&config, &mut recovery, &mut restarts) {
+                Ok(c) => {
                     eprintln!("zed_ros: the camera is back");
                     camera = Some(c);
                     last_frame = Instant::now();
+                    retry_log = None;
                 }
                 Err(e) => {
-                    eprintln!("zed_ros: {e}; trying again");
+                    // The same failure again (the camera unplugged, say) only every 30 s
+                    let new = retry_log
+                        .as_ref()
+                        .is_none_or(|(last, at): &(String, Instant)| {
+                            *last != e || at.elapsed() >= REPEAT_LOG_EVERY
+                        });
+                    if new {
+                        eprintln!("zed_ros: {e}; trying again");
+                        retry_log = Some((e, Instant::now()));
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
             continue;
         };
-        let got = match cam.next(Duration::from_millis(200)) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("zed_ros: the camera: {e}");
-                None
-            }
+        // Err: the camera stopped for good (its capture thread ended, e.g. the video left the
+        // bus), so it is opened again at once; it answers Err to every call until then
+        let (got, failed) = match cam.next(Duration::from_millis(200)) {
+            Ok(g) => (g, None),
+            Err(e) => (None, Some(e)),
         };
         let Some((mut frame, samples)) = got else {
-            if last_frame.elapsed() > STALL {
-                stalls += 1;
-                eprintln!(
-                    "zed_ros: no frame for {} s: opening the camera again",
-                    STALL.as_secs()
-                );
-                let v = cam.video().stats();
-                lost += v.missing_by_time;
-                ring_drops += v.ring_drops;
-                camera = None;
-            }
+            let why = match failed {
+                Some(e) => format!("the camera: {e}"),
+                None if last_frame.elapsed() > STALL => {
+                    format!("no frame for {} s", STALL.as_secs())
+                }
+                None => continue,
+            };
+            stalls += 1;
+            eprintln!("zed_ros: {why}: opening the camera again");
+            let v = cam.video().stats();
+            lost += v.missing_by_time;
+            ring_drops += v.ring_drops;
+            camera = None;
             continue;
         };
         last_frame = Instant::now();
@@ -695,7 +771,7 @@ fn run(a: Args) -> Result<(), String> {
         "zed_ros: done after {:.1} s: {} frames (rectified in {rect:.2} ms, at most \
          {rect_max:.2}), {} images published ({publish:.2} ms each, at most {publish_max:.2}), \
          {} IMU samples, {} errors{}; lost {lost} by the camera, {ring_drops} from the ring; \
-         {stalls} stalls",
+         {stalls} stalls, {restarts} restarts",
         started.elapsed().as_secs_f64(),
         total.frames,
         total.images,
@@ -723,6 +799,8 @@ fn main() -> ExitCode {
         let handler = on_signal as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
+        let restart = on_restart as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGUSR1, restart);
     }
     match run(a) {
         Ok(()) => ExitCode::SUCCESS,

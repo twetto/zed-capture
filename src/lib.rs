@@ -10,7 +10,8 @@
 //!   image sensors' frame pulses on: each frame with its pulse on the IMU's clock, its exposure
 //!   and the middle of it ([`sensor`]), and the IMU samples up to it ([`clock`]).
 //! - [`find`]: the camera's video and hidraw devices, from sysfs; it gives the IMU back to the
-//!   kernel when the ZED SDK left it detached ([`reattach_hid`]).
+//!   kernel when the ZED SDK left it detached ([`reattach_hid`]). [`reset`] restarts the camera
+//!   as a replug would, through its MCU; [`Recovery`] decides when, after failed opens.
 //! - [`nvjpg`] (feature `nvjpg-encoder`, on a Jetson): grey images to JPEG on its hardware encoder.
 //!
 //! The USB protocol (report layout, scales, the stream and ping requests) follows Stereolabs'
@@ -34,7 +35,7 @@ pub use active_exposure::ActiveStats;
 pub use auto_exposure::{AutoExposureConfig, GradientConfig, PredictionCheck, ToneCurve};
 pub use camera::Camera;
 pub use clock::FrameClock;
-pub use device::{Devices, find, reattach_hid};
+pub use device::{Devices, Recovery, find, reattach_hid, reset};
 pub use imu::{Imu, ImuSample, ImuStats};
 pub use sensor::{ExposureReading, ExposureStats, SensorTiming, Sensors, gain_multiplier};
 pub use video::{ExposureSource, Frame, ManualExposure, Video, VideoConfig, VideoStats};

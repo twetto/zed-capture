@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::clock::{ClockMap, FrameClock, Mark, MarkFit};
 use crate::monotonic_ns;
-use crate::sys::{self, READ, WRITE, ioc};
+use crate::sys;
 
 // Report ids and requests (zed-open-capture's sensorcapture_def.hpp).
 const REP_ID_SENSOR_DATA: u8 = 0x01;
@@ -39,10 +39,6 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 const CLOCK_WINDOWS: usize = 20;
 /// The frame marks in the fit: 10 s at 30 Hz.
 const FIT_MARKS: usize = 300;
-
-fn hidiocsfeature(len: usize) -> libc::c_ulong {
-    ioc(READ | WRITE, b'H', 0x06, len)
-}
 
 /// One IMU sample, in the IMU's own axes.
 #[derive(Clone, Copy, Debug)]
@@ -206,7 +202,7 @@ impl Drop for Imu {
 
 fn set_feature(fd: RawFd, report: &[u8]) -> io::Result<()> {
     let mut buf = report.to_vec();
-    sys::ioctl(fd, hidiocsfeature(buf.len()), buf.as_mut_ptr())
+    sys::ioctl(fd, sys::hidiocsfeature(buf.len()), buf.as_mut_ptr())
 }
 
 struct Reader {

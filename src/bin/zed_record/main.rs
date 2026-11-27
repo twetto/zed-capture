@@ -21,8 +21,9 @@
 //!
 //! If the video stops (no frame for 3 s: the camera went silent, or was unplugged), the camera is
 //! opened again and the recording goes on in the same file, from its first frame with a pulse;
-//! each stall is in the file's `stats` metadata. SIGUSR1 makes it reopen the camera at once (a
-//! test of that).
+//! when opening fails, the camera is restarted (its MCU, as a replug would) when zed-capture's
+//! `Recovery` says so. Each stall is in the file's `stats` metadata. SIGUSR1 makes it reopen the
+//! camera at once (a test of that).
 
 mod cdr;
 mod msgs;
@@ -44,7 +45,7 @@ use std::time::{Duration, Instant};
 use msgs::{Exposure, FrameTiming, Source};
 use zed_capture::{
     AutoExposureConfig, Camera, Devices, ExposureSource, Frame, GradientConfig, ManualExposure,
-    VideoConfig, find, monotonic_ns,
+    Recovery, VideoConfig, find, monotonic_ns,
 };
 
 const EYES: [&str; 2] = ["left", "right"];
@@ -848,6 +849,7 @@ fn run(a: Args) -> Result<(), String> {
                 if let Some(c) = camera.take() {
                     lost.add(&c);
                 }
+                let (mut recovery, mut restarts) = (Recovery::new(), 0);
                 while camera.is_none() && running() {
                     match open_camera(&a, &config, Duration::from_secs(15)) {
                         Ok(o) => {
@@ -858,17 +860,32 @@ fn run(a: Args) -> Result<(), String> {
                         Err(e) if e == STOPPED => break,
                         Err(e) => {
                             eprintln!("zed_record: opening the camera again: {e}");
-                            std::thread::sleep(Duration::from_secs(2));
+                            match recovery.failed() {
+                                Ok(Some(_)) => {
+                                    restarts += 1;
+                                    eprintln!("zed_record: restarted the camera");
+                                }
+                                Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+                                Err(e) => {
+                                    eprintln!("zed_record: restarting the camera: {e}");
+                                    std::thread::sleep(Duration::from_secs(2));
+                                }
+                            }
                         }
                     }
                 }
                 let gap = started.elapsed().as_secs_f64() - at;
                 stalls.push(format!(
-                    "at {at:.1} s ({why}): {}",
+                    "at {at:.1} s ({why}): {}{}",
                     if camera.is_some() {
                         format!("recording again after {gap:.1} s")
                     } else {
                         format!("not open again by the end, {gap:.1} s later")
+                    },
+                    match restarts {
+                        0 => String::new(),
+                        1 => ", the camera restarted once".into(),
+                        n => format!(", the camera restarted {n} times"),
                     }
                 ));
                 eprintln!("zed_record: {}", stalls.last().unwrap());

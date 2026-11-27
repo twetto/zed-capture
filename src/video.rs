@@ -903,6 +903,25 @@ impl Capture {
 
 /// Splits one side-by-side YUYV frame into left and right grey (each row: left eye's pixels,
 /// then the right eye's; Y in the even bytes).
+/// Whether another handle has the capture node `path`'s stream: V4L2 gives it to one handle (in
+/// uvcvideo, the first to set its format or ask for buffers, until it closes) and answers the
+/// others' buffer requests EBUSY. Asks for no buffers, which changes nothing.
+pub(crate) fn in_use(path: &Path) -> io::Result<bool> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let mut req: RequestBuffers = zeroed();
+    req.type_ = BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = MEMORY_MMAP;
+    match sys::ioctl(file.as_raw_fd(), VIDIOC_REQBUFS, &mut req) {
+        Ok(()) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn split_yuyv(src: &[u8], eye_width: usize, height: usize, left: &mut [u8], right: &mut [u8]) {
     let row = eye_width * 4;
     assert!(

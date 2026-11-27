@@ -93,6 +93,45 @@ detected"); the next 55 starts of the same code were clean. The same happened on
 only the ZED SDK running: errors more and more often, then a dead camera. Check with
 `journalctl -k | grep -c "status (-71)"`.
 
+On a quadruped robot (2026-11-26, behind its own USB hub) the video stopped with -71 errors
+and stayed so: opened again every 4 s for 4 minutes, a -71 at each start of the stream, the camera
+still on the bus, until a replug.
+
+### Restarting the camera without a replug
+
+The camera's MCU takes two of zed-open-capture's commands, feature reports on the IMU's hidraw
+node: `resetSensorModule` (report 0x21, request 0xE1: the MCU restarts, and the video's chip, the
+OV580, with it) and `resetVideoModule` (report 0x22, command 0x02: the OV580 alone). LabOrin,
+2026-11-27:
+
+- **The MCU's restart is a replug.** The request fails (EPIPE: the MCU restarts before it
+  answers); the IMU leaves the bus at once, the video 0.45 s later; both are back under new
+  device numbers, their nodes open, 1.1 s after the request. After it the camera streams as after
+  a power-up: 150 frames of 150, the IMU at 402 Hz, the sensors' sync output off (opening turns it
+  on).
+- **The OV580's reset alone leaves the camera half there.** Idle, nothing changes on the bus for
+  20 s, but the video answers every request -71 (`Failed to query ... UVC control 2 on unit 4:
+  -71`) until the first one makes it leave the bus and come back (0.9 s); streaming, it leaves at
+  once. Sent every 0.3 s for 8 s while the camera was being opened again, once in five runs the
+  video then stayed off the bus, the MCU on it; the MCU's restart brought it back (1.1 s).
+- The robot's stop above was not reproduced here: the MCU's restart is what its replug did.
+
+`reset()` sends the MCU's restart and waits for the camera to be back; `Recovery` decides when,
+after a failed open: at once when the video is on the bus but did not open, after 3 s when it is
+off the bus with the MCU on it, never when the MCU is not there either (unplugged). Never while
+another program has the video: it would stop that program's stream, so a second program that
+cannot open the camera must not restart it (a buffer request for none answers EBUSY then).
+`zed_ros` (also on SIGUSR1) and `zed_record` use it. On LabOrin, 30 Hz:
+
+| Test | Images again |
+|---|---|
+| `zed_ros`, SIGUSR1: a restart (5 runs) | 4.1-4.2 s after it: back on the bus in 1.2-1.3 s, then opening and the frame marks |
+| `zed_ros`, the OV580 reset every 0.3 s for 8 s (2 runs) | an MCU restart 3 s after the video left the bus; images 4-5 s after the last reset |
+| Another program holding the video when `zed_ros` starts | not restarted ("another program has the camera's video"); it exits |
+| `zed_record`, the OV580 reset every 0.3 s for 8 s | restarted once; recording again in the same file 4-5 s after the last reset |
+
+A subscriber counting `zed_ros`'s rectified images got them again with the same gaps.
+
 ## When the image is exposed
 
 ### Method

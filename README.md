@@ -122,6 +122,14 @@ IMU's stream on before the video's, or just after it, makes the video stop.
 **After the ZED SDK, the IMU comes back by itself.** The SDK leaves the kernel's driver detached
 from the IMU, so its hidraw node is gone; `find` attaches it again.
 
+**A stuck camera restarts without a replug.** Now and then the video stops with USB protocol
+errors (-71) and stays so when opened again, or leaves the bus and stays off it, until a replug.
+`reset()` does what the replug did: through the IMU's hidraw node it restarts the camera's MCU,
+which restarts the video's chip too; both are back ~1.1 s later. `Recovery` decides when, after a
+failed open: at once when the video is there but did not open, after 3 s off the bus; never while
+another program has the video (it would stop that program's stream). `zed_record` and `zed_ros`
+use it (docs/measurements.md).
+
 ## Tools
 
 ```
@@ -152,7 +160,8 @@ Records the images, IMU and frame timing into one MCAP file of ROS 2 messages, w
 definitions in the file: `ros2 bag info`, Foxglove and Python's `mcap-ros2-support` read it.
 Recording starts once the frame sync is ready (~3 s) and stops on Ctrl-C, SIGTERM or `--seconds`.
 If the video stops (no frame for 3 s: the camera went silent, or was unplugged), the recorder opens
-the camera again and goes on in the same file, about 3 s later; each stall is in the file's stats.
+the camera again and goes on in the same file, about 3 s later, restarting the camera if it does not
+open (above); each stall is in the file's stats.
 
 | Topic | Type | Stamp |
 |---|---|---|
@@ -194,9 +203,10 @@ through Vulkan: 2.9 ms a frame on an Orin Nano, checked against the CPU's when i
 pinned ones beside the node). Both eyes carry the frame's stamp (the left image's mid-exposure, on the system
 clock), so an exact time synchroniser pairs them. Images over Fast DDS's shared memory need a
 segment larger than the default 512 KB on the publisher (`FASTRTPS_DEFAULT_PROFILES_FILE`): with
-16 MB no frame was lost on the way, without it 0.4-2.6 % (docs/measurements.md). It is its own
-crate, `crates/zed-capture-ros`, built with a ROS 2 environment sourced (Humble or newer). The
-JPEGs need GStreamer's development files to build (`libgstreamer1.0-dev`,
+16 MB no frame was lost on the way, without it 0.4-2.6 % (docs/measurements.md). When the video
+stops it opens the camera again, restarting it if it does not open (above); SIGUSR1 restarts it at
+once. It is its own crate, `crates/zed-capture-ros`, built with a ROS 2 environment sourced
+(Humble or newer). The JPEGs need GStreamer's development files to build (`libgstreamer1.0-dev`,
 `libgstreamer-plugins-base1.0-dev`) and JetPack's encoder to run; elsewhere build it with
 `--no-default-features` (no JPEG topics, rectification on the CPU; `--features gpu` keeps the
 GPU's). A build with them on a machine without NVJPG or a Vulkan GPU says so and does without:

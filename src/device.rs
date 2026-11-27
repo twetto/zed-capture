@@ -188,6 +188,188 @@ pub fn reattach_hid() -> io::Result<usize> {
     Ok(done)
 }
 
+/// zed-open-capture's `REP_ID_REQUEST_SET` with `RQ_CMD_RST` (its `resetSensorModule`): the
+/// camera's MCU restarts, and the video's chip (the OV580) with it.
+const RESET_REPORT: [u8; 2] = [0x21, 0xe1];
+/// How long the camera has to leave the bus after the reset (ZED 2i: the IMU at once, the video
+/// 0.45 s later), and then to be back with its nodes open (1.1 s after the reset).
+const RESET_LEAVE: Duration = Duration::from_secs(3);
+const RESET_BACK: Duration = Duration::from_secs(10);
+
+/// Restarts the camera as unplugging and plugging it in again would: its MCU restarts, and the
+/// video's chip with it (zed-open-capture's `resetSensorModule`). Sent through the IMU's hidraw
+/// node, so it needs no access to the camera's USB devices, and works when the video does not
+/// answer or has left the bus. Close the camera first: both its USB devices leave the bus and come
+/// back under new numbers. Returns the camera's devices again (as [`find`]) once their nodes
+/// open: ~1.1 s on a ZED 2i.
+///
+/// Err, without restarting it: NotFound if no ZED's MCU (its IMU's hidraw node) is there, or more
+/// than one; ResourceBusy if another program has the camera's video (its stream would stop too: a
+/// second program that cannot open the camera must not restart it). Err if the camera did not
+/// leave the bus, or did not come back within 10 s.
+///
+/// It brings back video that stopped with USB protocol errors (-71) and stays so when opened
+/// again, or that left the bus and stays off it: see `docs/measurements.md`. [`Recovery`] decides
+/// when.
+pub fn reset() -> io::Result<Devices> {
+    let mut hids: Vec<PathBuf> = hid_nodes()?
+        .into_iter()
+        .filter(|(product, _, _)| MODELS.iter().any(|m| m.1 == *product))
+        .map(|(_, path, _)| path)
+        .collect();
+    if hids.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} ZED MCUs (IMU hidraw nodes) found, not one", hids.len()),
+        ));
+    }
+    let hid = hids.remove(0);
+    // A node that does not open (it is leaving the bus, say) streams to no other program
+    for (_, video) in videos()? {
+        if crate::video::in_use(&video).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!(
+                    "another program has the camera's video ({}): not restarting it",
+                    video.display()
+                ),
+            ));
+        }
+    }
+    let before = usb_devices();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&hid)
+        .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", hid.display())))?;
+    let mut report = RESET_REPORT;
+    // The MCU restarts before it answers: the request fails (EPIPE), as zed-open-capture expects
+    let _ = sys::ioctl(
+        file.as_raw_fd(),
+        sys::hidiocsfeature(report.len()),
+        report.as_mut_ptr(),
+    );
+    drop(file);
+
+    // Every device of the camera leaves the bus (or is back under another number) ...
+    let t0 = Instant::now();
+    let mut staying = before;
+    loop {
+        let now = usb_devices();
+        staying.retain(|d| now.contains(d));
+        if staying.is_empty() {
+            break;
+        }
+        if t0.elapsed() > RESET_LEAVE {
+            return Err(io::Error::other(format!(
+                "the camera did not restart: still on the bus after {} s: {}",
+                RESET_LEAVE.as_secs(),
+                staying
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // ... and comes back: its video and hidraw nodes, both open
+    loop {
+        let (videos, hids) = (videos()?, hid_nodes()?);
+        let opens = |path: &Path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
+        };
+        if !videos.is_empty()
+            && !missing_hid(&videos, &hids)
+            && videos.iter().all(|(_, path)| opens(path))
+            && hids.iter().all(|(_, path, _)| opens(path))
+        {
+            return find();
+        }
+        if t0.elapsed() > RESET_BACK {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "the camera did not come back within {} s of its restart",
+                    RESET_BACK.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long the video may be off the bus, the camera's MCU on it, before [`Recovery`] restarts the
+/// camera: it is normally back within a second (it leaves the bus when its chip resets).
+const VIDEO_GONE: Duration = Duration::from_secs(3);
+
+/// When to restart a camera that does not open ([`reset`]): call [`Recovery::failed`] after each
+/// failed open, [`Recovery::opened`] after one that worked. It restarts the camera at once when
+/// its video is there but did not open (stopped with USB protocol errors, say), and when its video
+/// has been off the bus for 3 s while its MCU is on it; not when the whole camera is gone
+/// (unplugged), nor while another program has its video.
+#[derive(Debug, Default)]
+pub struct Recovery {
+    video_gone_since: Option<Instant>,
+}
+
+impl Recovery {
+    pub fn new() -> Recovery {
+        Recovery::default()
+    }
+
+    /// After a failed open: restarts the camera if it is time to. Ok(Some(devices)) when it did,
+    /// Ok(None) when it is not time (or there is no camera to restart), Err when the restart
+    /// failed or was refused (another program has the video).
+    pub fn failed(&mut self) -> io::Result<Option<Devices>> {
+        if find().is_err() {
+            // The video (or the whole camera) is off the bus
+            let since = *self.video_gone_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < VIDEO_GONE {
+                return Ok(None);
+            }
+        }
+        self.video_gone_since = None;
+        match reset() {
+            Ok(devices) => Ok(Some(devices)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// After an open that worked.
+    pub fn opened(&mut self) {
+        self.video_gone_since = None;
+    }
+}
+
+/// (sysfs name, device number) of each Stereolabs USB device of a known model, video and IMU.
+fn usb_devices() -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let dev = entry.path();
+        let known = read_hex(&dev.join("idProduct"))
+            .is_some_and(|p| MODELS.iter().any(|m| m.0 == p || m.1 == p));
+        if read_hex(&dev.join("idVendor")) != Some(VENDOR) || !known {
+            continue;
+        }
+        if let Some(devnum) = fs::read_to_string(dev.join("devnum"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            out.push((entry.file_name().to_string_lossy().into_owned(), devnum));
+        }
+    }
+    out
+}
+
 fn read_hex(path: &Path) -> Option<u16> {
     u16::from_str_radix(fs::read_to_string(path).ok()?.trim(), 16).ok()
 }

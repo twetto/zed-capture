@@ -11,6 +11,11 @@ pub const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
     ((dir << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | nr as u32) as libc::c_ulong
 }
 
+/// `HIDIOCSFEATURE(len)`: send a feature report (its id first) to a hidraw device.
+pub const fn hidiocsfeature(len: usize) -> libc::c_ulong {
+    ioc(READ | WRITE, b'H', 0x06, len)
+}
+
 /// An ioctl, retried when a signal interrupts it.
 pub fn ioctl<T>(fd: RawFd, request: libc::c_ulong, arg: *mut T) -> io::Result<()> {
     loop {
@@ -63,7 +68,7 @@ mod tests {
         // VIDIOC_QUERYCAP, VIDIOC_DQBUF on 64-bit, HIDIOCSFEATURE(2)
         assert_eq!(ioc(READ, b'V', 0, 104), 0x8068_5600);
         assert_eq!(ioc(READ | WRITE, b'V', 17, 88), 0xc058_5611);
-        assert_eq!(ioc(READ | WRITE, b'H', 0x06, 2), 0xc002_4806);
+        assert_eq!(hidiocsfeature(2), 0xc002_4806);
         // USBDEVFS_IOCTL on 64-bit, USBDEVFS_CONNECT
         assert_eq!(ioc(READ | WRITE, b'U', 18, 16), 0xc010_5512);
         assert_eq!(ioc(0, b'U', 23, 0), 0x5517);
